@@ -157,7 +157,9 @@ struct fw_softc_offset {
 };
 
 constexpr fw_softc_offset kFwSoftcOffsets[] = {
+    {0x1040, 0x2740010}, /* 10.40: verified against kernel-10.40-data.bin */
     {0x1120, 0x2850010}, /* 11.20: verified against kernel-11.20-data.bin */
+    {0x1270, 0x2860010}, /* 12.70: verified against kernel-12.70-data.bin */
     {0x1360, 0x28A0010}, /* 13.60: verified against kernel-13.60-live.bin */
 };
 

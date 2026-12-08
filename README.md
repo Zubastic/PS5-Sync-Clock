@@ -81,8 +81,11 @@ boot-time cache inside the kernel's `srtc_softc` is empty. The fix
 writes `[softc + 0x28] = boot_2012_sec - uptime` (SRTC epoch is
 2012-01-01, unix minus 1325376000) directly into kernel memory:
 
+- firmware 10.40: `softc = KERNEL_ADDRESS_DATA_BASE + 0x2740010`
 - firmware 11.20: `softc = KERNEL_ADDRESS_DATA_BASE + 0x2850010`
-  (byte-exact per-firmware table; 13.60 = `+0x28A0010`);
+- firmware 12.70: `softc = KERNEL_ADDRESS_DATA_BASE + 0x2860010`
+- firmware 13.60: `softc = KERNEL_ADDRESS_DATA_BASE + 0x28A0010`
+  (byte-exact per-firmware table `kFwSoftcOffsets`);
 - unknown firmwares: a read-only runtime scan of the driver-data
   window below `allproc` finds the unique SAMU parameter block
   (byte-identical signature on 11.20/13.60) and derives
@@ -114,8 +117,8 @@ style, via libkernel stubs). Two modes:
 ## Requirements
 
 - A jailbroken PS5 with a payload loader (elfldr / Payload Manager /
-  PLK). Byte-exact SRTC offsets are known for 11.20 and 13.60; other
-  firmwares are handled by the runtime discovery scan.
+  PLK). Byte-exact SRTC offsets are known for 10.40, 11.20, 12.70, 13.60;
+  other firmwares are handled by the runtime discovery scan.
 - [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk) to
   build (Linux host; on Windows use WSL/VMware share).
 
