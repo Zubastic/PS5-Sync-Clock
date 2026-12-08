@@ -75,10 +75,11 @@ void srtc_probe(srtc_snapshot_t* out);
 bool srtc_set_unix_seconds(long long seconds, const char** error);
 
 /*
- * Read-only diagnostic: scan the kernel text for the srtc driver
- * globals and report every candidate with a dump of its softc fields
- * as JSON. Only kernel_copyout (fault-handled reads) is used, so this
- * is safe to call at any time and never panics the kernel.
+ * Read-only diagnostic: resolve the srtc softc (per-firmware offset
+ * table first, read-only runtime discovery for unknown firmwares)
+ * and report it as JSON with a dump of its softc fields. Only
+ * kernel_copyout of .data is used, so this is safe to call at any
+ * time and never panics the kernel.
  */
 bool srtc_scan_report(char* json, size_t json_size);
 
@@ -98,8 +99,15 @@ bool srtc_kernel_fix_boot_cache(long long unix_sec, const char** error);
 int srtc_diag_step(char* json, size_t json_size);
 
 /*
- * Dump the kernel .data region [DATA_BASE, ALLPROC + extra) to
- * /data/homebrew/kernel-11.20-data.bin (24-byte address header
+ * Build the firmware-aware dump path (/data/homebrew/kernel-<fw>-data.bin,
+ * e.g. kernel-11.20-data.bin) into `out`. Returns false when the
+ * firmware version cannot be determined.
+ */
+bool srtc_kdump_path(char* out, size_t out_size);
+
+/*
+ * Dump the kernel .data region [DATA_BASE, ALLPROC + extra) to the
+ * firmware-aware path from srtc_kdump_path (24-byte address header
  * first). Text is XOM and must NOT be read. Small chunks only.
  * Returns true on success.
  */

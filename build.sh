@@ -5,7 +5,7 @@
 set -e
 
 export PS5_PAYLOAD_SDK=${PS5_PAYLOAD_SDK:-/opt/ps5-payload-sdk}
-export BUILD_VERSION=${BUILD_VERSION:-1.0.0}
+export BUILD_VERSION=${BUILD_VERSION:-1.0.1}
 
 make clean
 rm -rf gen

@@ -1026,6 +1026,13 @@
           <button class="primary-btn" id="srtc-scan-btn" type="button">Scan</button>
           <span class="option-desc" id="srtc-scan">not scanned yet</span>
         </div>
+        <div class="option">
+          <span class="option-name">Kernel dump (read-only)</span>
+          <button class="primary-btn" id="kdump-btn" type="button">Dump</button>
+          <span class="option-desc">Dumps kernel .data ([DATA_BASE, ALLPROC]) to
+            /data/homebrew/kernel-&lt;fw&gt;-data.bin for offline offset
+            analysis. Progress is shown in on-screen notifications.</span>
+        </div>
       </div>
       <p class="status" id="msg"></p>
       <p class="status" id="srtc-msg"></p>
@@ -1363,6 +1370,34 @@ async function srtcScan(){
 
 document.getElementById("srtc-fix-btn").onclick = srtcFix;
 document.getElementById("srtc-scan-btn").onclick = srtcScan;
+
+/* Kernel dump row (Management): dump kernel .data ([DATA_BASE, ALLPROC +
+ * extra]) to /data/homebrew/kernel-<fw>-data.bin. Read-only (text is XOM
+ * and is never touched). The dump runs synchronously on the console and
+ * reports its progress through on-screen notifications ("kdump: N MB / M").
+ * The result path is shown in the SRTC status line below. */
+async function kdump(){
+  const btn = document.getElementById("kdump-btn");
+  btn.disabled = true;
+  setSrtcMsg("dumping kernel .data (progress is shown on the console screen)...");
+  try{
+    const r = await get("/api/kdump");
+    if(r === null){
+      setSrtcMsg("failed to reach the console API", "err");
+      return;
+    }
+    let j = {};
+    try{ j = JSON.parse(r); }catch(e){}
+    if(j.ok){
+      setSrtcMsg("kernel dump written: " + j.path, "ok");
+    }else{
+      setSrtcMsg("kdump failed: " + (j.detail || r || "unknown error"), "err");
+    }
+  }finally{
+    btn.disabled = false;
+  }
+}
+document.getElementById("kdump-btn").onclick = kdump;
 
 /* ---------- management tab ---------- */
 

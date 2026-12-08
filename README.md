@@ -82,9 +82,15 @@ writes `[softc + 0x28] = boot_2012_sec - uptime` (SRTC epoch is
 2012-01-01, unix minus 1325376000) directly into kernel memory:
 
 - firmware 11.20: `softc = KERNEL_ADDRESS_DATA_BASE + 0x2850010`
-  (hardcoded offset, no runtime sig-scanning);
+  (byte-exact per-firmware table; 13.60 = `+0x28A0010`);
+- unknown firmwares: a read-only runtime scan of the driver-data
+  window below `allproc` finds the unique SAMU parameter block
+  (byte-identical signature on 11.20/13.60) and derives
+  `softc_global = block - 0x950`; the discovered offset is cached
+  for the session;
 - only SDK primitives are used (`kernel_copyout`/`kernel_copyin`),
-  kernel text is never touched, so no kernel panics;
+  kernel text is never touched, so no kernel panics; every candidate
+  must pass kernel-heap pointer validation before any write;
 - the write happens **only when the probe shows the cache is actually
   broken** (`status != 0` or stale seconds);
 - trophy timestamp value = `unix*1e6 + 62135596800000000`.
@@ -107,8 +113,9 @@ style, via libkernel stubs). Two modes:
 
 ## Requirements
 
-- A jailbroken PS5 on firmware **11.20** with a payload loader
-  (elfldr / Payload Manager / PLK).
+- A jailbroken PS5 with a payload loader (elfldr / Payload Manager /
+  PLK). Byte-exact SRTC offsets are known for 11.20 and 13.60; other
+  firmwares are handled by the runtime discovery scan.
 - [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk) to
   build (Linux host; on Windows use WSL/VMware share).
 
@@ -208,8 +215,10 @@ gen-asset-module.py    embeds assets/ into a C module (from ps5-payload-sdk)
   which `Date.parse` would otherwise treat as browser-local time).
 - The web server sends `Cache-Control: no-store`, so UI updates are
   picked up without hard-refreshing the browser.
-- The firmware-specific SRTC offset (`DATA_BASE + 0x2850010`) is valid
-  for 11.20. Other firmwares need a new offset (kernel dumps from
-  `/api/kdump` are used to find it offline).
+- The SRTC offset comes from the per-firmware table (11.20, 13.60) or
+  the runtime SAMU-block scan for other firmwares. To add a byte-exact
+  entry for a new firmware, take a kernel dump via `/api/kdump` (the
+  file is named `kernel-<fw>-data.bin` automatically), find the SAMU
+  block offline and append `{fw, softc_rel}` to `kFwSoftcOffsets`.
 - This project assumes you understand the risks of running PS5
   homebrew payloads.

@@ -128,19 +128,55 @@ void restore(uint64_t saved_authid) {
  * valid, no SAMU involved. */
 
 /*
- * Per-firmware byte-exact offset of the srtc_softc pointer global,
- * relative to KERNEL_ADDRESS_DATA_BASE, is hardcoded in
- * srtc_resolve_softc below. Derived offline by matching the unique
- * SAMU parameter block (0x0100000100000000 / ...
- * 0x0000000500000000 / 0x0000000100000002 ...) and the surrounding
- * structure against reference kernel dumps:
- *   11.20: SAMU block at data-rel 0x2850960, block - softc = 0x950
- *          (same delta as 13.60); the neighborhood (zero run, heap
- *          pointer pair at G-8/G, 593 identical qwords vs 13.60)
- *          confirms data-rel 0x2850010.
+ * Locating the srtc_softc pointer global (kernel .data, driver-data
+ * cluster right below allproc). Two mechanisms:
+ *
+ *  1. Per-firmware byte-exact offset table (fast path), derived
+ *     offline by matching the unique SAMU parameter block and its
+ *     neighborhood against reference kernel dumps:
+ *       11.20: softc global at data-rel 0x2850010 (block 0x2850960)
+ *       13.60: softc global at data-rel 0x28A0010 (block 0x28A0960)
+ *     On both firmwares block - softc = 0x950 and the block layout
+ *     (see the signature in srtc_samu_block_at) is byte-identical.
+ *
+ *  2. Runtime discovery for unknown firmwares: a read-only scan of
+ *     [allproc - 1MB, allproc) for the SAMU block signature; the
+ *     softc global is the qword at block - 0x950. A discovered
+ *     offset is cached for the session so the scan runs at most once
+ *     per firmware.
+ *
  * NEVER scan kernel text: it is XOM under the hypervisor and any
  * kernel_copyout of it panics the kernel. Data reads/writes only.
+ * Every candidate must pass the kernel-heap pointer validation, so
+ * a wrong hit can never turn into a wild kernel write.
  */
+
+struct fw_softc_offset {
+  uint32_t fw;         /* kernel_get_fw_version() >> 16, e.g. 0x1120 */
+  uint64_t softc_rel;  /* data-relative offset of the softc pointer global */
+};
+
+constexpr fw_softc_offset kFwSoftcOffsets[] = {
+    {0x1120, 0x2850010}, /* 11.20: verified against kernel-11.20-data.bin */
+    {0x1360, 0x28A0010}, /* 13.60: verified against kernel-13.60-live.bin */
+};
+
+/* softc pointer global = SAMU parameter block - 0x950 (11.20 + 13.60). */
+constexpr uint64_t kSamuBlockSoftcDelta = 0x950;
+
+/* Scan window for the runtime discovery: the softc global sits
+ * 0x25D60 (11.20) / 0x29E70 (13.60) below allproc, so 1 MB below
+ * allproc covers several times the observed per-firmware drift. */
+constexpr uint64_t kScanWindowBelowAllproc = 0x100000;
+
+/* Last successful resolution (for the JSON report and the scan cache). */
+struct srtc_resolve_info {
+  uint32_t fw;         /* firmware the cached offset was found on  */
+  uint64_t global_rel; /* data-relative offset of the global       */
+  bool cached;         /* global_rel came from the discovery scan  */
+  char method[8];      /* "cache" | "table" | "scan"               */
+};
+static srtc_resolve_info g_resolve = {};
 
 bool srtc_kread64(uint64_t kaddr, uint64_t* out) {
   return kernel_copyout(static_cast<intptr_t>(kaddr), out, sizeof(*out)) == 0;
@@ -151,10 +187,125 @@ bool srtc_kwrite64(uint64_t kaddr, uint64_t val) {
 }
 
 /*
- * Resolve the srtc_softc pointer using the per-firmware offset table.
- * Strictly read-only: one 8-byte copyout from .data, then validation
- * copyouts from the pointed-to heap structure. If any validation
- * fails, nothing else is touched (no text access anywhere).
+ * Kernel-heap pointer sanity (mirrors kernel_is_heap_addr): kernel
+ * heap pointers look like 0xffff926d_xxxxxxxx.
+ */
+bool srtc_is_heap_ptr(uint64_t v) {
+  if ((v & 7) || (v >> 48) != 0xffff) {
+    return false;
+  }
+  const uint64_t hi = (v >> 32) & 0xffff;
+  return hi != 0 && hi != 0xffff;
+}
+
+/*
+ * Read the softc pointer candidate at `global` and validate it.
+ * NOTE: no lock-field check. In the 13.60 dump softc+8 (the sx
+ * lock) reads as 0 while unlocked, so requiring it non-zero would
+ * reject a perfectly valid softc. The heap-pointer sanity is
+ * sufficient and panic-safe.
+ */
+bool srtc_try_softc_global(uint64_t global, uint64_t* softc_out) {
+  uint64_t softc = 0;
+  if (!srtc_kread64(global, &softc)) {
+    return false;
+  }
+  if (!srtc_is_heap_ptr(softc)) {
+    return false;
+  }
+  *softc_out = softc;
+  return true;
+}
+
+/*
+ * Verify the SAMU parameter block signature at `block`. The six
+ * qwords are byte-identical in the 11.20 and 13.60 reference dumps
+ * (block+0x00/0x38/0x40/0x70/0x78/0xB0), making false positives
+ * practically impossible inside the driver-data window.
+ */
+bool srtc_samu_block_at(uint64_t block) {
+  static const struct {
+    uint64_t off;
+    uint64_t val;
+  } sig[] = {
+      {0x00, 0x0100000100000000ULL},
+      {0x38, 0x0000000100000000ULL},
+      {0x40, 0x0000000100000001ULL},
+      {0x70, 0x0000000500000000ULL},
+      {0x78, 0x0000000100000002ULL},
+      {0xB0, 0x0000000300000002ULL},
+  };
+  for (const auto& s : sig) {
+    uint64_t v = 0;
+    if (!srtc_kread64(block + s.off, &v) || v != s.val) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/*
+ * Runtime discovery (unknown firmware): scan [allproc - 1MB, allproc)
+ * for the SAMU block signature and take the qword at block - 0x950
+ * as the srtc_softc pointer global. Strictly read-only kernel .data
+ * access in 0x4000 chunks (the proven kdump read size); a candidate
+ * is only accepted when it holds a valid kernel-heap pointer.
+ */
+bool srtc_scan_softc_global(uint64_t data, uint64_t allproc,
+                            uint64_t* global_out, uint64_t* softc_out,
+                            uint32_t* blocks_out) {
+  uint64_t lo = (allproc - data > kScanWindowBelowAllproc)
+                    ? allproc - kScanWindowBelowAllproc
+                    : data;
+  static uint8_t buf[0x4000];
+  uint32_t blocks = 0;
+  for (uint64_t base = lo; base < allproc; base += sizeof(buf)) {
+    uint64_t chunk = sizeof(buf);
+    if (base + chunk > allproc) {
+      chunk = allproc - base;
+    }
+    if (kernel_copyout(static_cast<intptr_t>(base), buf,
+                       static_cast<size_t>(chunk)) != 0) {
+      continue; /* should not happen inside .data; skip the chunk */
+    }
+    for (uint64_t o = 0; o + 8 <= chunk; o += 8) {
+      uint64_t q1 = 0;
+      memcpy(&q1, buf + o, sizeof(q1));
+      if (q1 != 0x0100000100000000ULL) {
+        continue;
+      }
+      const uint64_t block = base + o;
+      if (!srtc_samu_block_at(block)) {
+        continue;
+      }
+      blocks++;
+      if (block < data + kSamuBlockSoftcDelta) {
+        continue;
+      }
+      const uint64_t global = block - kSamuBlockSoftcDelta;
+      uint64_t softc = 0;
+      if (!srtc_try_softc_global(global, &softc)) {
+        continue;
+      }
+      *global_out = global;
+      *softc_out = softc;
+      if (blocks_out) {
+        *blocks_out = blocks;
+      }
+      return true;
+    }
+  }
+  if (blocks_out) {
+    *blocks_out = blocks;
+  }
+  return false;
+}
+
+/*
+ * Resolve the srtc_softc pointer: per-firmware table first; when the
+ * firmware is unknown (or its table entry does not validate) fall
+ * back to the read-only runtime discovery scan. Strictly read-only;
+ * a scan-discovered offset is cached for the session.
  */
 bool srtc_resolve_softc(uint64_t* global_out, uint64_t* softc_out,
                         const char** error) {
@@ -167,58 +318,84 @@ bool srtc_resolve_softc(uint64_t* global_out, uint64_t* softc_out,
     return false;
   }
 
-  /* Single supported firmware for now: 11.20. On any other firmware
-   * the pointer at the 11.20 offset will fail validation below, so
-   * this stays panic-safe either way. */
-  const uint64_t global = data + 0x2850010;
-  if (global >= allproc) {
-    if (error) {
-      *error = "offset beyond mapped data";
+  const uint32_t fw = kernel_get_fw_version() >> 16;
+  g_resolve.fw = fw;
+  g_resolve.method[0] = '\0';
+
+  /* 1. Offset discovered by an earlier scan on this same firmware. */
+  if (g_resolve.cached && g_resolve.fw == fw) {
+    const uint64_t global = data + g_resolve.global_rel;
+    uint64_t softc = 0;
+    if (global < allproc && srtc_try_softc_global(global, &softc)) {
+      snprintf(g_resolve.method, sizeof(g_resolve.method), "cache");
+      if (global_out) {
+        *global_out = global;
+      }
+      if (softc_out) {
+        *softc_out = softc;
+      }
+      return true;
     }
-    return false;
+    g_resolve.cached = false; /* stale: rediscover below */
   }
 
+  /* 2. Byte-exact per-firmware table. */
+  for (const auto& e : kFwSoftcOffsets) {
+    if (e.fw != fw) {
+      continue;
+    }
+    const uint64_t global = data + e.softc_rel;
+    uint64_t softc = 0;
+    if (global < allproc && srtc_try_softc_global(global, &softc)) {
+      g_resolve.global_rel = e.softc_rel;
+      snprintf(g_resolve.method, sizeof(g_resolve.method), "table");
+      if (global_out) {
+        *global_out = global;
+      }
+      if (softc_out) {
+        *softc_out = softc;
+      }
+      return true;
+    }
+    log_message("srtc: fw %#x table offset %#llx failed validation\n",
+                fw, (unsigned long long)e.softc_rel);
+    break; /* fall through to the discovery scan */
+  }
+
+  /* 3. Runtime discovery for unknown firmwares. */
+  uint64_t global = 0;
   uint64_t softc = 0;
-  if (!srtc_kread64(global, &softc)) {
-    if (error) {
-      *error = "read of srtc_softc global failed";
+  uint32_t blocks = 0;
+  if (srtc_scan_softc_global(data, allproc, &global, &softc, &blocks)) {
+    g_resolve.global_rel = global - data;
+    g_resolve.cached = true;
+    snprintf(g_resolve.method, sizeof(g_resolve.method), "scan");
+    log_message("srtc: fw %#x scan found softc global at data+%#llx "
+                "(softc %#llx, %u block hit(s))\n",
+                fw, (unsigned long long)g_resolve.global_rel,
+                (unsigned long long)softc, blocks);
+    if (global_out) {
+      *global_out = global;
     }
-    return false;
+    if (softc_out) {
+      *softc_out = softc;
+    }
+    return true;
   }
 
-  /* Heap pointer sanity (mirrors kernel_is_heap_addr): kernel heap
-   * pointers look like 0xffff926d_xxxxxxxx. */
-  if ((softc & 7) || (softc >> 48) != 0xffff) {
-    if (error) {
-      *error = "global does not hold a heap pointer";
-    }
-    return false;
+  log_message("srtc: softc resolve failed for fw %#x (%u block hit(s))\n",
+              fw, blocks);
+  if (error) {
+    *error = blocks ? "SAMU block found but softc pointer invalid"
+                    : "srtc softc not found (unknown firmware)";
   }
-  const uint64_t hi = (softc >> 32) & 0xffff;
-  if (hi == 0 || hi == 0xffff) {
-    if (error) {
-      *error = "global pointer not kernel-heap";
-    }
-    return false;
-  }
-
-  /* NOTE: no lock-field check here. In the 13.60 dump softc+8 (the
-   * sx lock) reads as 0 while unlocked, so requiring it non-zero
-   * would reject a perfectly valid softc. The heap-pointer sanity
-   * above is sufficient and panic-safe. */
-
-  if (global_out) {
-    *global_out = global;
-  }
-  if (softc_out) {
-    *softc_out = softc;
-  }
-  return true;
+  return false;
 }
 
 /*
- * Read-only JSON report of the resolved srtc softc, including a dump
- * of the first 0x40 bytes of the structure. No kernel write.
+ * Read-only JSON report of the resolved srtc softc, including the
+ * firmware, the resolution method (table/scan) and a dump of the
+ * first 0x40 bytes of the structure. No kernel write.
  */
 bool srtc_scan_report_impl(char* json, size_t json_size) {
   uint64_t global = 0;
@@ -226,9 +403,14 @@ bool srtc_scan_report_impl(char* json, size_t json_size) {
   const char* err = nullptr;
   const bool ok = srtc_resolve_softc(&global, &softc, &err);
 
-  size_t len = static_cast<size_t>(
-      snprintf(json, json_size, "{\"count\":%d,\"error\":\"%s\"",
-               ok ? 1 : 0, ok ? "" : (err ? err : "unknown")));
+  size_t len = static_cast<size_t>(snprintf(
+      json, json_size,
+      "{\"count\":%d,\"error\":\"%s\",\"fw\":\"%x.%02x\",\"fw_raw\":%u,"
+      "\"method\":\"%s\",\"rel\":\"%#llx\"",
+      ok ? 1 : 0, ok ? "" : (err ? err : "unknown"),
+      g_resolve.fw >> 8, g_resolve.fw & 0xff, g_resolve.fw,
+      ok ? g_resolve.method : "",
+      ok ? (unsigned long long)g_resolve.global_rel : 0ULL));
   if (ok && len + 512 < json_size) {
     uint64_t q[8] = {};
     for (int f = 0; f < 8; f++) {
@@ -390,8 +572,24 @@ int srtc_diag_step(char* json, size_t json_size) {
 }
 
 /*
+ * Firmware-aware dump path: /data/homebrew/kernel-<fw>-data.bin
+ * (e.g. kernel-11.20-data.bin). The kernel encodes the firmware
+ * digits as hex nibbles (0x1120 = "11.20"), so they are printed
+ * with %x, not %u. Returns false when the firmware is unknown.
+ */
+bool srtc_kdump_path(char* out, size_t out_size) {
+  const uint32_t fw = kernel_get_fw_version() >> 16;
+  if (!fw || fw == 0xffff) {
+    return false;
+  }
+  snprintf(out, out_size, "/data/homebrew/kernel-%x.%02x-data.bin",
+           fw >> 8, fw & 0xff);
+  return true;
+}
+
+/*
  * Dump the kernel .data region [DATA_BASE, ALLPROC + extra) to a file
- * on the console: /data/homebrew/kernel-11.20-data.bin. The text
+ * on the console: /data/homebrew/kernel-<fw>-data.bin. The text
  * segment is deliberately NOT read: it is XOM (execute-only) under
  * the hypervisor and any read of it panics the kernel; the data
  * segment, however, is freely readable (the SDK credential helpers
@@ -419,7 +617,14 @@ bool srtc_kdump_file(long long extra, const char** error) {
   mkdir("/data", 0777);
   mkdir("/data/homebrew", 0777);
 
-  const char* path = "/data/homebrew/kernel-11.20-data.bin";
+  char path[64];
+  if (!srtc_kdump_path(path, sizeof(path))) {
+    log_message("kdump: firmware version unknown\n");
+    if (error) {
+      *error = "firmware version unknown";
+    }
+    return false;
+  }
   FILE* out = fopen(path, "wb");
   if (!out) {
     log_message("kdump: open %s failed: errno=%d\n", path, errno);

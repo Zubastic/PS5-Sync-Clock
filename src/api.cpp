@@ -225,9 +225,13 @@ void api_handle_request(const http_request_t* req) {
       http_send_error_json(req->fd, detail);
       return;
     }
-    http_send_json(req->fd,
-                   "{\"ok\":true,\"path\":\"/data/homebrew/"
-                   "kernel-11.20-data.bin\"}");
+    char path[64];
+    if (!srtc_kdump_path(path, sizeof(path))) {
+      snprintf(path, sizeof(path), "/data/homebrew");
+    }
+    char ok_json[96];
+    snprintf(ok_json, sizeof(ok_json), "{\"ok\":true,\"path\":\"%s\"}", path);
+    http_send_json(req->fd, ok_json);
     return;
   }
   if (strcmp(req->path, "/api/srtc/fix") == 0) {
